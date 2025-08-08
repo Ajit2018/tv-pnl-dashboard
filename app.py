@@ -1,126 +1,194 @@
 # app.py
+
 import streamlit as st
 import pandas as pd
 import numpy as np
 
-# ─── 1) CONFIGURE ────────────────────────────────────────────────
+# ─── 1) CONFIG ────────────────────────────────────────────────────────────────
+
 CSV_URL = "https://ajitpalsingh2025.pythonanywhere.com/data/TradingView_Alerts_Log.csv"
-REFRESH_SEC = 5
 
-st.set_page_config(
-    page_title="TradingView PnL Dashboard",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+# Define your markets
+NIFTY50   = { "ADANIENT","ADANIPORTS","APOLLOHOSP","BAJAJ_AUTO","BAJAJFINSV","BHARTIARTL",
+              "BPCL","BRITANNIA","CIPLA","COALINDIA","DIVISLAB","DRREDDY","EICHERMOT",
+              "HCLTECH","HDFC","HDFCBANK","HEROMOTOCO","HINDALCO","HINDUNILVR","ICICIBANK",
+              "INDUSINDBK","INFY","ITC","JSWSTEEL","KOTAKBANK","LT","LTIM","M&M","MARUTI",
+              "NESTLEIND","NTPC","ONGC","POWERGRID","RELIANCE","SBIN","SUNPHARMA","TATACHEM",
+              "TATAMOTORS","TATASTEEL","TECHM","TITAN","ULTRACEMCO","UPL","WIPRO" }
 
-# ─── 2) UTILS ────────────────────────────────────────────────────
+US_STOCKS = { "AAPL","AMGN","AMZN","AXP","BA","CAT","CRM","CSCO","CVX","DIS","DOW","GS",
+              "HD","HON","IBM","INTC","JNJ","JPM","KO","MCD","MSFT","NKE","NVDA","TRV",
+              "UNH","V","WMT","XOM","GOOGL","META" }
 
-@st.cache_data(ttl=REFRESH_SEC)
-def load_raw() -> pd.DataFrame:
-    # load the two-column CSV: [AlertTime, RawDesc]
+CRYPTO    = { "BTCUSD","ETHUSD","XRPUSD","LINKUSD","SOLUSD","DOTUSD","DOGEUSD","ADAUSD",
+              "BATUSD","UNIUSD","MKRUSD","YFIUSD","XLMUSD","ATOMUSD","AVAXUSD","FILUSD" }
+
+FOREX     = { "AUDCAD","AUDCHF","AUDJPY","AUDNZD","AUDUSD","CADCHF","CADJPY","CHFJPY",
+              "EURAUD","EURCAD","EURCHF","EURGBP","EURJPY","EURNZD","EURUSD","GBPCHF",
+              "GBPJPY","GBPUSD","NZDCAD","NZDCHF","NZDJPY","NZDUSD","USDCAD","USDCHF",
+              "USDJPY" }
+
+# Build a reverse lookup
+SYMBOL_TO_MARKET = { s: "NIFTY50"   for s in NIFTY50   }
+SYMBOL_TO_MARKET.update({ s: "US_STOCKS" for s in US_STOCKS })
+SYMBOL_TO_MARKET.update({ s: "CRYPTO"    for s in CRYPTO    })
+SYMBOL_TO_MARKET.update({ s: "FOREX"     for s in FOREX     })
+
+DEFAULT_INVEST = {
+    "NIFTY50":   100000.0,
+    "US_STOCKS":  1000.0,
+    "CRYPTO":     1000.0,
+    "FOREX":      1000.0,
+}
+
+# ─── 2) SIDEBAR CONTROLS ──────────────────────────────────────────────────────
+
+st.sidebar.title("⚙️ Settings")
+
+# Market filter
+markets = list(DEFAULT_INVEST.keys())
+sel_markets = st.sidebar.multiselect("Market", markets, default=markets)
+
+# Investment per market
+invest = {}
+for m in markets:
+    invest[m] = st.sidebar.number_input(
+        f"Invest per {m}",
+        min_value=0.0,
+        value=DEFAULT_INVEST[m],
+        step=100.0,
+        format="%.0f"
+    )
+
+# Auto-refresh toggle
+autorefresh = st.sidebar.checkbox("Auto-refresh every 5 s", value=True)
+
+# ─── 3) DATA LOADING & CACHE ──────────────────────────────────────────────────
+
+@st.cache_data(ttl=5)
+def load_alerts(csv_url):
     df = pd.read_csv(
-        CSV_URL,
-        names=["AlertTime", "RawDesc"],
+        csv_url,
+        names=["AlertTime","RawDesc"],
         header=0,
         parse_dates=["AlertTime"],
-        dtype={"RawDesc": str},
     )
-    # drop placeholder rows
-    df = df[df.RawDesc != "{{strategy.order.alert_message}}"].copy()
+    # drop the placeholder rows
+    df = df[df["RawDesc"] != "{{strategy.order.alert_message}}"]
+    # split out Action & Symbol
+    parts = df["RawDesc"].str.split(",", expand=True)
+    df["Action"]   = parts[0]
+    df["Symbol"]   = parts[1]
     return df
 
-@st.cache_data(ttl=REFRESH_SEC)
-def build_trades(raw: pd.DataFrame) -> pd.DataFrame:
-    # split the RawDesc into parts
-    parts = raw["RawDesc"].str.split(",", expand=True)
-    parts.columns = ["Action", "Symbol", "Price", "Quantity", "RawTs", "CorrelationID"]
-    parts["Price"]    = pd.to_numeric(parts["Price"], errors="coerce")
-    parts["Quantity"] = pd.to_numeric(parts["Quantity"], errors="coerce")
-    parts["Action"]   = parts["Action"].astype(str)
-    parts["Symbol"]   = parts["Symbol"].astype(str)
-    parts["RawTs"]    = parts["RawTs"].astype(str)
+@st.cache_data(ttl=5)
+def build_trades(df):
+    df = df.sort_values(["Symbol","AlertTime"]).reset_index(drop=True)
+    records = []
+    open_count = {}
+    cur_tid    = {}
 
-    # attach AlertTime
-    R = raw[["AlertTime"]].join(parts)
+    # 1) assign TradeID only when we see ENTRY or matching EXIT
+    for _, row in df.iterrows():
+        s = row.Symbol
+        a = row.Action
 
-    # only keep ENTRY_* or EXIT_*
-    R = R[R["Action"].str.startswith(("ENTRY", "EXIT"))].reset_index(drop=True)
+        if s not in open_count:
+            open_count[s] = 0
+            cur_tid[s]    = 0
 
-    # sort and assign a per-symbol running TradeID
-    R = R.sort_values(["Symbol","AlertTime"]).reset_index(drop=True)
-    R["Side"] = np.where(R["Action"].str.endswith("LONG"), +1, -1)
-    R["isEntry"] = R["Action"].str.startswith("ENTRY")
-    R["TradeID"] = (
-        R.groupby("Symbol")["isEntry"]
-         .cumsum()  # count the entries
-    ).astype(int)
+        # ENTRY starts a new trade
+        if a.startswith("ENTRY"):
+            open_count[s] += 1
+            cur_tid[s]    += 1
+            records.append({**row, "TradeID": cur_tid[s]})
 
-    # drop any EXIT that has no matching ENTRY before it, and drop trailing ENTRYs
-    # build a set of (Symbol,TradeID) that actually have an EXIT
-    exits = set(R.loc[R["Action"].str.startswith("EXIT"), ["Symbol","TradeID"]].itertuples(index=False, name=None))
-    R = R[R.apply(lambda row: (row.Symbol, row.TradeID) in exits, axis=1)]
+        # EXIT pairs with the current open trade
+        elif a.startswith("EXIT") and open_count[s] > 0:
+            open_count[s] -= 1
+            records.append({**row, "TradeID": cur_tid[s]})
 
-    # now we know every TradeID for each symbol has exactly one ENTRY row and one EXIT row
-    # pivot them into a single row per trade:
-    entries = R[R.isEntry].set_index(["Symbol","TradeID"])
-    exits   = R[~R.isEntry].set_index(["Symbol","TradeID"])
+    trades = pd.DataFrame(records)
 
-    T = pd.DataFrame({
-      "EntryTime":  entries["AlertTime"],
-      "EntryPrice": entries["Price"],
-      "ExitTime":   exits["AlertTime"],
-      "ExitPrice":  exits["Price"],
-      "Quantity":   entries["Quantity"],
-      "Side":       entries["Side"],
-    })
+    # 2) keep only those trades with exactly 1 ENTRY + 1 EXIT
+    grp = trades.groupby(["Symbol","TradeID"])["Action"].agg(list).reset_index()
+    good = grp[
+        grp["Action"].apply(lambda L: sum(x.startswith("ENTRY") for x in L)==1
+                                   and sum(x.startswith("EXIT")  for x in L)==1)
+    ][["Symbol","TradeID"]]
+    trades = trades.merge(good, on=["Symbol","TradeID"], how="inner")
 
-    # compute PnL
-    T["PnL"] = (T["ExitPrice"] - T["EntryPrice"]) * T["Quantity"] * T["Side"]
-    T["CumuPnL"] = T.groupby("Symbol")["PnL"].cumsum()
+    # 3) pivot ENTRY vs EXIT
+    entries = trades[trades.Action.str.startswith("ENTRY")].copy()
+    exits   = trades[trades.Action.str.startswith("EXIT")].copy()
 
-    # global index and symbol filter
-    T = T.reset_index().sort_values("EntryTime")
-    return T
+    entries = entries.rename(columns={
+        "AlertTime":"EntryTime",
+        "RawDesc":  "RawEntry"
+    })[["Symbol","TradeID","EntryTime","RawEntry"]]
 
-# ─── 3) UI ────────────────────────────────────────────────────────
+    exits   = exits.rename(columns={
+        "AlertTime":"ExitTime",
+        "RawDesc":  "RawExit"
+    })[["Symbol","TradeID","ExitTime","RawExit"]]
 
-st.title("📈 TradingView PnL Dashboard")
+    df = pd.merge(entries, exits, on=["Symbol","TradeID"], how="inner")
 
-# trigger a periodic rerun
-st_autorefresh = st.sidebar.checkbox("Auto-refresh every %d s" % REFRESH_SEC, value=True)
+    # 4) parse prices
+    df["EntryPrice"] = df["RawEntry"].str.split(",").str[2].astype(float)
+    df["ExitPrice"]  = df["RawExit"].str.split(",").str[2].astype(float)
 
-raw  = load_raw()
-trds = build_trades(raw)
+    # 5) determine long vs short
+    df["Side"] = np.where(df["RawEntry"].str.startswith("ENTRY_LONG"), +1, -1)
 
-# sidebar filter
-all_syms = sorted(trds["Symbol"].unique())
-sel = st.sidebar.multiselect("Filter symbol", ["<all>"]+all_syms, default=["<all>"])
-if "<all>" not in sel:
-    trds = trds[trds["Symbol"].isin(sel)]
+    return df
 
-# top-line stats
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Trades",         f"{len(trds):,}")
-col2.metric("Total PnL",      f"${trds['PnL'].sum():,.2f}")
-pf = (trds.loc[trds.PnL>0, "PnL"].sum() /
-      trds.loc[trds.PnL<0, "PnL"].abs().sum()
-      if (trds.PnL<0).any() else np.nan)
-col3.metric("Profit Factor",   f"{pf:.2f}")
-wr = (trds["PnL"]>0).mean()*100
-col4.metric("Win Rate",        f"{wr:.1f}%")
+# ─── 4) MAIN ──────────────────────────────────────────────────────────────────
 
-# PnL over time chart
-st.subheader("Cumulative PnL over Time")
-chart_data = trds.set_index("EntryTime")["CumuPnL"]
-st.line_chart(chart_data)
+# 4a) load raw alerts
+raw = load_alerts(CSV_URL)
 
-# trades table
+# 4b) build closed trades
+trades = build_trades(raw)
+
+# 4c) classify market & filter
+trades["Market"] = trades["Symbol"].map(lambda s: SYMBOL_TO_MARKET.get(s, "OTHER"))
+trades = trades[trades["Market"].isin(sel_markets)]
+
+# 4d) compute quantity based on user investment
+trades["InvestAmt"] = trades["Market"].map(lambda m: invest[m])
+trades["Quantity"]  = (trades["InvestAmt"] / trades["EntryPrice"]).round(6)
+
+# 4e) compute PnL
+trades["PnL"]       = (trades["ExitPrice"] - trades["EntryPrice"]) * trades["Quantity"] * trades["Side"]
+trades["CumuPnL"]   = trades["PnL"].cumsum()
+
+# ─── 5) METRICS & CHARTS ───────────────────────────────────────────────────────
+
+st.title("🚀 TradingView PnL Dashboard")
+
+# Top‐line stats
+st.metric("Trades", len(trades))
+st.metric("Total PnL", f"${trades['PnL'].sum():,.2f}")
+st.metric("Profit Factor",
+          f"{trades[trades.PnL>0]['PnL'].sum()/abs(trades[trades.PnL<0]['PnL'].sum()):.2f}")
+st.metric("Win Rate",
+          f"{(trades.PnL>0).mean()*100:.1f}%")
+
+# Cumulative PnL line chart
+st.subheader("Cumulative PnL Over Time")
+st.line_chart(trades.set_index("ExitTime")["CumuPnL"])
+
+# Recent closed trades table
 st.subheader("Recent Closed Trades")
 st.dataframe(
-    trds[["Symbol","TradeID","EntryTime","EntryPrice","ExitPrice","Quantity","PnL","CumuPnL"]],
-    use_container_width=True,
-    height=300,
+    trades
+      .sort_values("ExitTime", ascending=False)
+      .loc[:, ["Symbol","TradeID","EntryTime","ExitTime","EntryPrice","ExitPrice","Quantity","PnL","CumuPnL"]],
+    height=400,
 )
 
-st.caption("↻ Data auto-refreshes; orphan ENTRY/EXIT pairs dropped automatically.")
+# auto‐refresh
+if autorefresh:
+    st.experimental_rerun()
 
