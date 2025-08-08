@@ -43,7 +43,7 @@ st.title("📈 TradingView PnL Dashboard")
 
 CSV_URL = st.secrets.get("CSV_URL", "") or st.text_input(
     "Raw CSV URL",
-    value="https://ajitpalsingh0522.pythonanywhere.com/data/TradingView_Alerts_Log.csv"
+    value="https://ajitpalsingh2025.pythonanywhere.com/data/TradingView_Alerts_Log.csv"
 )
 if not CSV_URL:
     st.warning("Enter your CSV_URL above.")
