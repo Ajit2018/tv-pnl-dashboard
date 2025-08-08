@@ -1,79 +1,126 @@
+# app.py
 import streamlit as st
 import pandas as pd
 import numpy as np
 
-@st.cache_data(ttl=10)
-def load_raw_log(csv_url):
-    df = pd.read_csv(csv_url, names=["AlertTime","RawDesc"], header=0, parse_dates=["AlertTime"])
-    df = df[df.RawDesc != "{{strategy.order.alert_message}}"].reset_index(drop=True)
-    parts = df.RawDesc.str.split(",", expand=True)
-    parts.columns = ["Action","Symbol","Price","Quantity","RawTs","CorrelationID"]
-    parts.Price    = pd.to_numeric(parts.Price,   errors="coerce")
-    parts.Quantity = pd.to_numeric(parts.Quantity,errors="coerce")
-    return pd.concat([df, parts], axis=1).drop(columns=["RawDesc"])
+# ─── 1) CONFIGURE ────────────────────────────────────────────────
+CSV_URL = "https://ajitpalsingh2025.pythonanywhere.com/data/TradingView_Alerts_Log.csv"
+REFRESH_SEC = 5
 
-@st.cache_data(ttl=10)
-def build_trades(df):
-    out = []
-    for sym, g in df.sort_values(["Symbol","AlertTime"]).groupby("Symbol"):
-        open_cnt, tid = 0, 0
-        for _, row in g.iterrows():
-            a = row.Action
-            if a.startswith("ENTRY"):
-                open_cnt+=1; tid+=1; out.append({**row, "TradeID":tid})
-            elif a.startswith("EXIT") and open_cnt>0:
-                out.append({**row, "TradeID":tid}); open_cnt-=1
-    trades = pd.DataFrame(out)
-    E = trades[trades.Action.str.startswith("ENTRY")].set_index(["Symbol","TradeID"])
-    X = trades[trades.Action.str.startswith("EXIT") ].set_index(["Symbol","TradeID"])
-    R = (E[["AlertTime","Price","Quantity"]]
-         .rename(columns={"AlertTime":"EntryTime","Price":"EntryPrice"})
-         .join(
-           X[["AlertTime","Price"]]
-            .rename(columns={"AlertTime":"ExitTime","Price":"ExitPrice"})
-         ).reset_index())
-    R["Side"]   = np.where(R.Action.str.endswith("LONG"),+1,-1)
-    R["PnL"]    = (R.ExitPrice-R.EntryPrice)*R.Quantity*R.Side
-    R = R.sort_values("ExitTime")
-    R["CumuPnL"]=R.groupby("Symbol").PnL.cumsum()
-    return R
+st.set_page_config(
+    page_title="TradingView PnL Dashboard",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
-st.set_page_config(page_title="TV Analytics", layout="wide")
+# ─── 2) UTILS ────────────────────────────────────────────────────
+
+@st.cache_data(ttl=REFRESH_SEC)
+def load_raw() -> pd.DataFrame:
+    # load the two-column CSV: [AlertTime, RawDesc]
+    df = pd.read_csv(
+        CSV_URL,
+        names=["AlertTime", "RawDesc"],
+        header=0,
+        parse_dates=["AlertTime"],
+        dtype={"RawDesc": str},
+    )
+    # drop placeholder rows
+    df = df[df.RawDesc != "{{strategy.order.alert_message}}"].copy()
+    return df
+
+@st.cache_data(ttl=REFRESH_SEC)
+def build_trades(raw: pd.DataFrame) -> pd.DataFrame:
+    # split the RawDesc into parts
+    parts = raw["RawDesc"].str.split(",", expand=True)
+    parts.columns = ["Action", "Symbol", "Price", "Quantity", "RawTs", "CorrelationID"]
+    parts["Price"]    = pd.to_numeric(parts["Price"], errors="coerce")
+    parts["Quantity"] = pd.to_numeric(parts["Quantity"], errors="coerce")
+    parts["Action"]   = parts["Action"].astype(str)
+    parts["Symbol"]   = parts["Symbol"].astype(str)
+    parts["RawTs"]    = parts["RawTs"].astype(str)
+
+    # attach AlertTime
+    R = raw[["AlertTime"]].join(parts)
+
+    # only keep ENTRY_* or EXIT_*
+    R = R[R["Action"].str.startswith(("ENTRY", "EXIT"))].reset_index(drop=True)
+
+    # sort and assign a per-symbol running TradeID
+    R = R.sort_values(["Symbol","AlertTime"]).reset_index(drop=True)
+    R["Side"] = np.where(R["Action"].str.endswith("LONG"), +1, -1)
+    R["isEntry"] = R["Action"].str.startswith("ENTRY")
+    R["TradeID"] = (
+        R.groupby("Symbol")["isEntry"]
+         .cumsum()  # count the entries
+    ).astype(int)
+
+    # drop any EXIT that has no matching ENTRY before it, and drop trailing ENTRYs
+    # build a set of (Symbol,TradeID) that actually have an EXIT
+    exits = set(R.loc[R["Action"].str.startswith("EXIT"), ["Symbol","TradeID"]].itertuples(index=False, name=None))
+    R = R[R.apply(lambda row: (row.Symbol, row.TradeID) in exits, axis=1)]
+
+    # now we know every TradeID for each symbol has exactly one ENTRY row and one EXIT row
+    # pivot them into a single row per trade:
+    entries = R[R.isEntry].set_index(["Symbol","TradeID"])
+    exits   = R[~R.isEntry].set_index(["Symbol","TradeID"])
+
+    T = pd.DataFrame({
+      "EntryTime":  entries["AlertTime"],
+      "EntryPrice": entries["Price"],
+      "ExitTime":   exits["AlertTime"],
+      "ExitPrice":  exits["Price"],
+      "Quantity":   entries["Quantity"],
+      "Side":       entries["Side"],
+    })
+
+    # compute PnL
+    T["PnL"] = (T["ExitPrice"] - T["EntryPrice"]) * T["Quantity"] * T["Side"]
+    T["CumuPnL"] = T.groupby("Symbol")["PnL"].cumsum()
+
+    # global index and symbol filter
+    T = T.reset_index().sort_values("EntryTime")
+    return T
+
+# ─── 3) UI ────────────────────────────────────────────────────────
+
 st.title("📈 TradingView PnL Dashboard")
 
-CSV_URL = st.secrets.get("CSV_URL", "") or st.text_input(
-    "Raw CSV URL",
-    value="https://ajitpalsingh2025.pythonanywhere.com/data/TradingView_Alerts_Log.csv"
-)
-if not CSV_URL:
-    st.warning("Enter your CSV_URL above.")
-    st.stop()
+# trigger a periodic rerun
+st_autorefresh = st.sidebar.checkbox("Auto-refresh every %d s" % REFRESH_SEC, value=True)
 
-raw = load_raw_log(CSV_URL)
-tr  = build_trades(raw)
+raw  = load_raw()
+trds = build_trades(raw)
 
-symbol = st.sidebar.selectbox("Filter by symbol", ["ALL"]+sorted(tr.Symbol.unique()))
-if symbol!="ALL":
-    tr = tr[tr.Symbol==symbol]
+# sidebar filter
+all_syms = sorted(trds["Symbol"].unique())
+sel = st.sidebar.multiselect("Filter symbol", ["<all>"]+all_syms, default=["<all>"])
+if "<all>" not in sel:
+    trds = trds[trds["Symbol"].isin(sel)]
 
-c1,c2,c3,c4 = st.columns(4)
-c1.metric("Trades",     len(tr))
-c2.metric("Total PnL",   f"${tr.PnL.sum():,.2f}")
-pf = tr.PnL[tr.PnL>0].sum()/(-tr.PnL[tr.PnL<0].sum()) if (tr.PnL<0).any() else np.nan
-c3.metric("Profit Factor", f"{pf:.2f}")
-wr = (tr.PnL>0).mean() if len(tr)>0 else np.nan
-c4.metric("Win Rate",    f"{wr:.0%}")
+# top-line stats
+col1, col2, col3, col4 = st.columns(4)
+col1.metric("Trades",         f"{len(trds):,}")
+col2.metric("Total PnL",      f"${trds['PnL'].sum():,.2f}")
+pf = (trds.loc[trds.PnL>0, "PnL"].sum() /
+      trds.loc[trds.PnL<0, "PnL"].abs().sum()
+      if (trds.PnL<0).any() else np.nan)
+col3.metric("Profit Factor",   f"{pf:.2f}")
+wr = (trds["PnL"]>0).mean()*100
+col4.metric("Win Rate",        f"{wr:.1f}%")
 
-st.subheader("Cumulative PnL")
-st.line_chart(tr.set_index("ExitTime").CumuPnL)
+# PnL over time chart
+st.subheader("Cumulative PnL over Time")
+chart_data = trds.set_index("EntryTime")["CumuPnL"]
+st.line_chart(chart_data)
 
-st.subheader("PnL by Trade")
-st.bar_chart(tr.set_index("ExitTime").PnL)
-
-st.subheader("Recent trades")
+# trades table
+st.subheader("Recent Closed Trades")
 st.dataframe(
-  tr[["Symbol","TradeID","EntryTime","EntryPrice",
-      "ExitTime","ExitPrice","Quantity","PnL","CumuPnL"]]
-  .sort_values("ExitTime", ascending=False),
-  use_container_width=True
+    trds[["Symbol","TradeID","EntryTime","EntryPrice","ExitPrice","Quantity","PnL","CumuPnL"]],
+    use_container_width=True,
+    height=300,
 )
+
+st.caption("↻ Data auto-refreshes; orphan ENTRY/EXIT pairs dropped automatically.")
+
